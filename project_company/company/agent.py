@@ -38,7 +38,8 @@ def build_system_prompt(profile: CompanyProfile) -> str:
             "Сверяй день прогнозируемого дефицита с фактическим eta_day поставщика. "
             "Выбирай дешёвого S1, когда он успевает, и резервного S2, когда нужен ранний "
             "приход. Используй более дорогого S3, если возможностей S2 недостаточно. "
-            "Ограничь закупку прогнозом спроса до конца сценария и текущим лимитом "
+            "Пополняй недостающий объём на ближайшие дни. Пропусти закупку, если склад "
+            "и поставки в пути уже покрывают оставшийся спрос. Ограничь объём текущим лимитом "
             "max_order_qty_by_supplier. После заказа учитывай израсходованную кассу. "
             "На всплеске спроса или при риске дефицита умеренно повышай цену. "
             "Используй результаты действий для актуальных остатков, цены и кассы."
@@ -117,30 +118,31 @@ def _supply_context(sim: CompanySim) -> Dict[str, Any]:
     arrivals: Dict[int, int] = {}
     for shipment in sim.in_transit:
         arrivals[shipment.eta_day] = arrivals.get(shipment.eta_day, 0) + shipment.qty
-    demand_by_day = {
-        day: sim.estimate_retail_demand(day)
-        for day in range(sim.day, days_total + 1)
-    }
-
     stock = sim.stock
+    demand_total = 0
+    stockout_total = 0
     forecast = []
-    for day in range(sim.day, min(days_total, sim.day + 2) + 1):
+    for day in range(sim.day, days_total + 1):
         stock += arrivals.get(day, 0)
-        demand = demand_by_day[day]
+        demand = sim.estimate_retail_demand(day)
         stockout = max(0, demand - stock)
         stock = max(0, stock - demand)
-        forecast.append({
-            "day": day,
-            "estimated_demand": demand,
-            "estimated_stockout": stockout,
-            "estimated_ending_stock": stock,
-        })
+        demand_total += demand
+        stockout_total += stockout
+        if day <= sim.day + 2:
+            forecast.append({
+                "day": day,
+                "estimated_demand": demand,
+                "estimated_stockout": stockout,
+                "estimated_ending_stock": stock,
+            })
 
     return {
         "eta_day_by_supplier": eta_days,
         "arrivals_qty_by_day": dict(sorted(arrivals.items())),
         "days_after_today": days_total - sim.day,
-        "estimated_demand_through_horizon": sum(demand_by_day.values()),
+        "estimated_demand_through_horizon": demand_total,
+        "estimated_stockouts_through_horizon": stockout_total,
         "max_order_qty_by_supplier": order_limits,
         "forecast": forecast,
     }
