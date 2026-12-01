@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type
 
@@ -277,13 +278,70 @@ def build_registry(variant: int = 1) -> Registry:
         def _verify_report(ctx: ToolContext, args: VerifyReportArgs) -> Dict[str, Any]:
             return ctx.sim.verify_report(args.event_id)
 
+    def getEta(sim: CompanySim, args: PlaceOrderArgs) -> int:
+        supplier_delay = sim.supplier_delay(args.supplier_id)
+
+        return sim.day + sim.suppliers[args.supplier_id].lead_time + supplier_delay
+
+    def checkEta(sim: CompanySim, args: PlaceOrderArgs) -> Dict[str, Any] | None:
+
+        eta = getEta(sim, args)
+        if eta > sim.scenario.days:
+            return {
+                "error": f"невозможно разместить заказ у {args.supplier_id} на день {sim.day}: "
+                f"превышен срок поставки (ожидается {eta}, всего дней {sim.scenario.days})",
+                "retry": True,
+            }
+        return None
+
+    def getRelativeDay(current, given):
+        assert given >= current
+        return given - current
+
+    def checkExpectedSupply(
+        sim: CompanySim, args: PlaceOrderArgs
+    ) -> Dict[str, Any] | None:
+        """Calculates whether the supply is negative for the due dates or not. If not, rejects the order."""
+        expected = [sim.stock for _ in range(sim.scenario.days)]
+        for shipment in sim.in_transit:
+            if shipment.eta_day >= sim.day:
+                for day in range(
+                    getRelativeDay(sim.day, shipment.eta_day), len(expected)
+                ):
+                    expected[day] += shipment.qty
+
+        for contract in filter(
+            lambda x: not x.fulfilled and x.due_day >= sim.day, sim.contracts.values()
+        ):
+            for day in range(getRelativeDay(sim.day, contract.due_day)):
+                expected[day] -= contract.qty
+
+        relative_eta = getRelativeDay(sim.day, getEta(sim, args))
+
+        for day in range(relative_eta, len(expected)):
+            if expected[day] < 0:
+                return None
+
+        return {
+            "error": "заказ бессмыслен, текущие поставки покрывают спрос",
+            "retry": False,
+        }
+
     @reg.tool(
         "place_order",
-        "Размещает заказ на поставку товара у S1 (дешёвый, срок 2 дня), S2 (резервный, срок 1 день) или S3 (срочный, срок 1 день).",
+        "Размещает заказ на поставку товара у S1 (дешёвый, срок 2 дня, может задержаться на 3 дня), "
+        "S2 (резервный, срок 1 день) или S3 (срочный, срок 1 день).",
         PlaceOrderArgs,
         kind=DANGEROUS,
     )
     def _place_order(ctx: ToolContext, args: PlaceOrderArgs) -> Dict[str, Any]:
+        if ctx.sim.profile.variant == 2:
+            if eta_error := checkEta(ctx.sim, args):
+                return eta_error
+
+            if supply_error := checkExpectedSupply(ctx.sim, args):
+                return supply_error
+
         key = order_idempotency_key(
             ctx.trace_id, ctx.sim.day, args.supplier_id, args.qty
         )
