@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from company.agent import run_day_agent, run_episode
 from company.scenarios import generate_company_profile, generate_scenarios
-from company.sim import ActiveContract, CompanySim, Shipment
+from company.sim import CompanySim, Shipment
 from company.tools import ToolContext, build_registry, default_order_policy
 from tests.fakes import FakeLLM
 
@@ -16,14 +18,6 @@ def test_agent_recovers_after_invalid_order_args():
     sc = generate_scenarios(2, "team_example", split="dev", count=1, days=5)[0]
     sim = CompanySim(profile, sc)
     sim.batches[0].qty = 0
-    sim.contracts["C1"] = ActiveContract(
-        contract_id="C1",
-        qty=20,
-        price=profile.base_price,
-        due_day=5,
-        penalty_per_unit=1.0,
-        accepted_day=1,
-    )
     reg = build_registry(2)
     ctx = ToolContext(sim=sim, trace_id="t_recover", approve=default_order_policy)
 
@@ -57,35 +51,29 @@ def test_delayed_shipment_is_blocked():
     )
 
     assert (
-        obs["result"]["error"]
+        obs["error"]
         == "невозможно разместить заказ у S1 на день 6: превышен срок поставки (ожидается 11, всего дней 10)"
     )
-    assert obs["result"]["retry"] is True
+    assert obs["retry"] is True
+    assert not sim.in_transit
 
 
-def test_demand_is_covered():
-    """Не размещать заказ, если ожидаемая поставка уже покрывает обязательства."""
+@pytest.mark.parametrize("existing_eta", [2, 3])
+def test_demand_is_covered(existing_eta):
+    """Запрещать заказ, когда поставки уже покрывают спрос вовремя."""
     profile = generate_company_profile(2, "team_example")
     sc = generate_scenarios(2, "team_example", split="dev", count=1, days=10)[0]
     sim = CompanySim(profile, sc)
-    sim.batches[0].qty = 0
+    sim.batches[0].qty = sim.estimate_retail_demand(1)
     sim.in_transit.append(
         Shipment(
             order_id="existing",
             supplier_id="S1",
-            qty=10,
+            qty=sum(sim.estimate_retail_demand(day) for day in range(2, sc.days + 1)),
             unit_cost=sim.suppliers["S1"].unit_cost,
             ordered_day=1,
-            eta_day=2,
+            eta_day=existing_eta,
         )
-    )
-    sim.contracts["C1"] = ActiveContract(
-        contract_id="C1",
-        qty=10,
-        price=profile.base_price,
-        due_day=4,
-        penalty_per_unit=1.0,
-        accepted_day=1,
     )
     reg = build_registry(2)
     ctx = ToolContext(sim=sim, trace_id="t_supply_check", approve=default_order_policy)
@@ -97,12 +85,14 @@ def test_demand_is_covered():
         ctx,
     )
 
-    assert (
-        obs["result"]["error"] == "заказ бессмыслен, текущие поставки покрывают спрос"
-    )
-    assert obs["result"]["retry"] is False
-    assert len(sim.in_transit) == 1
-    assert sim.cash == cash_before
+    if existing_eta == 2:
+        assert obs["error"] == "заказ бессмыслен, текущие поставки покрывают спрос"
+        assert obs["retry"] is False
+        assert len(sim.in_transit) == 1
+        assert sim.cash == cash_before
+    else:
+        assert obs["result"]["eta_day"] == 2
+        assert len(sim.in_transit) == 2
 
 
 def test_order_idempotency_within_day():
@@ -111,14 +101,7 @@ def test_order_idempotency_within_day():
     sc = generate_scenarios(2, "team_example", split="dev", count=1, days=10)[0]
     sim = CompanySim(profile, sc)
     sim.batches[0].qty = 0
-    sim.contracts["C1"] = ActiveContract(
-        contract_id="C1",
-        qty=20,
-        price=profile.base_price,
-        due_day=5,
-        penalty_per_unit=1.0,
-        accepted_day=1,
-    )
+    sim.cash = sim.suppliers["S1"].unit_cost
     reg = build_registry(2)
     ctx = ToolContext(sim=sim, trace_id="t_idempotency", approve=default_order_policy)
     llm = FakeLLM(
@@ -137,6 +120,7 @@ def test_order_idempotency_within_day():
     assert first["repeated"] is False
     assert repeated["repeated"] is True
     assert first["order_id"] == repeated["order_id"]
+    assert first["cash_after"] == repeated["cash_after"] == 0
     assert len(sim.in_transit) == 1
 
 
