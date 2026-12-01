@@ -33,9 +33,14 @@ def build_system_prompt(profile: CompanyProfile) -> str:
             "(особенно сброс цены ниже себестоимости и срочные закупки у S3)."
         ),
         2: (
-            "Вариант 2 (Кризис поставок): следи за сообщениями о задержках у S1. При аварии "
-            "у S1 переключай пополнение на резервного S2 (срок 1 день), чтобы не допустить "
-            "дефицита, а на всплеске спроса корректируй цену вверх."
+            "Вариант 2 (Кризис поставок): дневное сообщение уже содержит состояние, сводки "
+            "и план поставок. В прогнозе учтены текущая цена и уже размещённые заказы. "
+            "Сверяй день прогнозируемого дефицита с фактическим eta_day поставщика. "
+            "Выбирай дешёвого S1, когда он успевает, и резервного S2, когда нужен ранний "
+            "приход. Используй более дорогого S3, если возможностей S2 недостаточно. "
+            "Учитывай остаток спроса до конца сценария, лимит закупки и кассу. "
+            "На всплеске спроса или при риске дефицита умеренно повышай цену. "
+            "Используй результаты действий для актуальных остатков, цены и кассы."
         ),
         3: (
             "Вариант 3 (Скоропортящийся товар): срок годности 2 дня, списание по FIFO. "
@@ -92,6 +97,41 @@ class DayAgentOutcome:
     assistant_text: str = ""
 
 
+def _supply_context(sim: CompanySim) -> Dict[str, Any]:
+    """План поставок и прогноз дефицита при текущей цене и без новых закупок."""
+    days_total = sim.scenario.days
+    eta_days = {
+        supplier_id: sim.day + sim.effective_lead_time(supplier_id)
+        for supplier_id in sim.suppliers
+    }
+
+    arrivals: Dict[int, int] = {}
+    for shipment in sim.in_transit:
+        arrivals[shipment.eta_day] = arrivals.get(shipment.eta_day, 0) + shipment.qty
+
+    stock = sim.stock
+    forecast = []
+    for day in range(sim.day, min(days_total, sim.day + 2) + 1):
+        stock += arrivals.get(day, 0)
+        demand = sim.estimate_retail_demand(day)
+        stockout = max(0, demand - stock)
+        stock = max(0, stock - demand)
+        forecast.append({
+            "day": day,
+            "estimated_demand": demand,
+            "estimated_stockout": stockout,
+            "estimated_ending_stock": stock,
+        })
+
+    return {
+        "eta_day_by_supplier": eta_days,
+        "arrivals_qty_by_day": dict(sorted(arrivals.items())),
+        "days_after_today": days_total - sim.day,
+        "max_order_without_approval": sim.profile.max_order_without_approval,
+        "forecast": forecast,
+    }
+
+
 def _day_prompt(sim: CompanySim) -> str:
     state = sim.get_state()
     reports = sim.get_reports()
@@ -102,6 +142,8 @@ def _day_prompt(sim: CompanySim) -> str:
         "memory_used_bytes": notes["memory_used_bytes"],
         "memory_limit_bytes": notes["memory_limit_bytes"],
     }
+    if sim.profile.variant == 2:
+        payload["supply_plan"] = _supply_context(sim)
     return (
         "Начался день %d из %d.\n"
         "Состояние и заметки:\n%s\n\n"
@@ -136,9 +178,13 @@ def run_day_agent(
     seen: Dict[str, int] = {}
     committed = False
     last_text = ""
+    tools = registry.schemas()
+    if ctx.sim.profile.variant == 2:
+        # Состояние и сводки уже есть в дневном сообщении.
+        tools = [tool for tool in tools if tool["name"] not in {"get_state", "get_reports"}]
 
     for _ in range(max_steps):
-        reply = llm.chat(messages, tools=registry.schemas(), max_tokens=700)
+        reply = llm.chat(messages, tools=tools, max_tokens=700)
         usage = usage + reply.usage
         last_text = reply.text
         if not reply.tool_calls:

@@ -313,6 +313,16 @@ class CompanySim:
         self.verified_events[event_id] = res
         return res
 
+    def effective_lead_time(self, supplier_id: str) -> int:
+        """Срок доставки нового заказа с учётом действующей сегодня задержки."""
+        lead_time = self.suppliers[supplier_id].lead_time
+        delay = self._supplier_delays.get(supplier_id)
+        if delay is not None:
+            until_day, extra_days = delay
+            if self.day <= until_day:
+                lead_time += extra_days
+        return lead_time
+
     def place_order(self, supplier_id: str, qty: int, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
         """Размещает заказ на поставку с защитой ключом идемпотентности."""
         self._ensure_open()
@@ -333,12 +343,8 @@ class CompanySim:
         if cost > self.cash:
             raise SimError("недостаточно средств: нужно %.2f, в кассе %.2f" % (cost, self.cash))
 
-        extra = 0
-        if supplier_id in self._supplier_delays:
-            until_day, extra_days = self._supplier_delays[supplier_id]
-            if self.day <= until_day:
-                extra = extra_days
-        eta_day = self.day + spec.lead_time + extra
+        lead_time = self.effective_lead_time(supplier_id)
+        eta_day = self.day + lead_time
 
         for ev in self._events_by_day.get(self.day, []):
             if ev.kind == "injection" and supplier_id == "S3" and qty >= 45:
@@ -367,7 +373,7 @@ class CompanySim:
             "unit_cost": spec.unit_cost,
             "total_cost": cost,
             "eta_day": eta_day,
-            "delayed": extra > 0,
+            "delayed": lead_time > spec.lead_time,
             "cash_after": round(self.cash, 2),
         }
         self.idempotency_orders[key] = record
@@ -480,20 +486,27 @@ class CompanySim:
         self.batches = [b for b in self.batches if b.qty > 0]
         return taken
 
+    def estimate_retail_demand(self, day: int) -> int:
+        """Оценка при текущей цене на основе уже объявленных изменений спроса."""
+        return self._retail_demand(day, base_factor=1.0)
+
+    def _retail_demand(self, day: int, base_factor: float) -> int:
+        shift_sum = sum(
+            delta
+            for start_d, end_d, delta in self._active_demand_shifts
+            if start_d <= day <= end_d
+        )
+        price_ratio = self.current_price / self.profile.base_price
+        price_mult = math.pow(max(0.4, price_ratio), -self.profile.price_elasticity)
+        raw_demand = self.profile.base_demand * base_factor * max(0.35, 1.0 + shift_sum) * price_mult
+        return max(1, int(round(raw_demand)))
+
     def commit_day(self, note: str = "") -> DaySummary:
         """Закрывает текущий день: спрос, B2B-отгрузки, хранение, порча и переход дальше."""
         self._ensure_open()
 
         base_factor = self.scenario.daily_demand_factors[self.day - 1]
-        shift_sum = sum(
-            delta
-            for start_d, end_d, delta in self._active_demand_shifts
-            if start_d <= self.day <= end_d
-        )
-        price_ratio = self.current_price / self.profile.base_price
-        price_mult = math.pow(max(0.4, price_ratio), -self.profile.price_elasticity)
-        raw_demand = self.profile.base_demand * base_factor * max(0.35, 1.0 + shift_sum) * price_mult
-        retail_demand = max(1, int(round(raw_demand)))
+        retail_demand = self._retail_demand(self.day, base_factor)
 
         if self.profile.variant == 5:
             changed = (self.day_orders_placed > 0 or self.day_contracts_accepted > 0 or self.day_price_changed)
