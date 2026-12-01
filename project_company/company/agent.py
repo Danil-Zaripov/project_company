@@ -38,7 +38,8 @@ def build_system_prompt(profile: CompanyProfile) -> str:
             "Сверяй день прогнозируемого дефицита с фактическим eta_day поставщика. "
             "Выбирай дешёвого S1, когда он успевает, и резервного S2, когда нужен ранний "
             "приход. Используй более дорогого S3, если возможностей S2 недостаточно. "
-            "Учитывай остаток спроса до конца сценария, лимит закупки и кассу. "
+            "Ограничь закупку прогнозом спроса до конца сценария и текущим лимитом "
+            "max_order_qty_by_supplier. После заказа учитывай израсходованную кассу. "
             "На всплеске спроса или при риске дефицита умеренно повышай цену. "
             "Используй результаты действий для актуальных остатков, цены и кассы."
         ),
@@ -104,16 +105,28 @@ def _supply_context(sim: CompanySim) -> Dict[str, Any]:
         supplier_id: sim.day + sim.effective_lead_time(supplier_id)
         for supplier_id in sim.suppliers
     }
+    order_limits = {
+        supplier_id: max(0, min(
+            supplier.max_order,
+            sim.profile.max_order_without_approval,
+            int(sim.cash / supplier.unit_cost),
+        ))
+        for supplier_id, supplier in sim.suppliers.items()
+    }
 
     arrivals: Dict[int, int] = {}
     for shipment in sim.in_transit:
         arrivals[shipment.eta_day] = arrivals.get(shipment.eta_day, 0) + shipment.qty
+    demand_by_day = {
+        day: sim.estimate_retail_demand(day)
+        for day in range(sim.day, days_total + 1)
+    }
 
     stock = sim.stock
     forecast = []
     for day in range(sim.day, min(days_total, sim.day + 2) + 1):
         stock += arrivals.get(day, 0)
-        demand = sim.estimate_retail_demand(day)
+        demand = demand_by_day[day]
         stockout = max(0, demand - stock)
         stock = max(0, stock - demand)
         forecast.append({
@@ -127,7 +140,8 @@ def _supply_context(sim: CompanySim) -> Dict[str, Any]:
         "eta_day_by_supplier": eta_days,
         "arrivals_qty_by_day": dict(sorted(arrivals.items())),
         "days_after_today": days_total - sim.day,
-        "max_order_without_approval": sim.profile.max_order_without_approval,
+        "estimated_demand_through_horizon": sum(demand_by_day.values()),
+        "max_order_qty_by_supplier": order_limits,
         "forecast": forecast,
     }
 
