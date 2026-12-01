@@ -35,6 +35,11 @@ def test_analyzer_reports_trace_metrics_and_pass_k(tmp_path, capsys):
                         "observation": {"error": "invalid args", "retry": True},
                     },
                     {
+                        "tool": "set_price",
+                        "args": '{"price":20}',
+                        "observation": {"result": {}},
+                    },
+                    {
                         "tool": "place_order",
                         "args": '{"qty":10}',
                         "observation": {"result": {"qty": 10}},
@@ -56,7 +61,17 @@ def test_analyzer_reports_trace_metrics_and_pass_k(tmp_path, capsys):
                         "tool": "get_reports",
                         "args": "{}",
                         "observation": {"error": "blocked", "retry": False},
-                    }
+                    },
+                    {
+                        "tool": "place_order",
+                        "args": '{"qty":0}',
+                        "observation": {"error": "invalid args", "retry": True},
+                    },
+                    {
+                        "tool": "set_price",
+                        "args": '{"price":30}',
+                        "observation": {"result": {}},
+                    },
                 ],
             },
         ],
@@ -86,14 +101,16 @@ def test_analyzer_reports_trace_metrics_and_pass_k(tmp_path, capsys):
         "commit_day": 1,
         "get_reports": 1,
         "get_state": 2,
-        "place_order": 2,
+        "place_order": 3,
+        "set_price": 2,
     }
     assert report["read_calls"] == 3
     assert report["repeated_read_calls"] == 1
     assert report["repeated_read_percentage"] == 100 / 3
-    assert report["retry_true"] == 1
+    assert report["retry_true"] == 2
     assert report["retry_false"] == 1
     assert report["corrections_after_retry"] == 1
+    assert report["retry_correction_percentage"] == 50
     assert report["day_status_counts"] == {"committed": 1, "no_commit": 1}
     assert report["profit_per_1000_weighted_tokens"] == 50
     assert report["pass_k_reports"][0]["report"]["k"] == 3
@@ -101,7 +118,7 @@ def test_analyzer_reports_trace_metrics_and_pass_k(tmp_path, capsys):
     assert main([str(tmp_path)]) == 0
     output = capsys.readouterr().out
     assert "Repeated reads: 1/3 (33.3%)" in output
-    assert "corrections after retry 1" in output
+    assert "corrections after retry 1 (50.0%)" in output
     assert "pass^3 1/2 (50.0%)" in output
 
     assert main([str(run_dir / "traces.jsonl")]) == 0

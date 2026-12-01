@@ -131,7 +131,7 @@ def _collect_trace_metrics(
             if not isinstance(steps, list):
                 raise ValueError("steps in %s must be an array" % path)
             read_signatures: Counter[Tuple[str, str]] = Counter()
-            retries_for_day: List[Optional[bool]] = []
+            pending_retries = set()
             for step in steps:
                 if not isinstance(step, dict):
                     raise ValueError("each trace step in %s must be an object" % path)
@@ -139,21 +139,20 @@ def _collect_trace_metrics(
                 tool_calls[tool] += 1
                 observation = step.get("observation")
                 retry = _observation_retry(observation)
-                retries_for_day.append(retry)
                 if retry is True:
                     retry_true += 1
+                    pending_retries.add(tool)
                 elif retry is False:
                     retry_false += 1
+                    pending_retries.discard(tool)
+                elif tool in pending_retries and _observation_succeeded(observation):
+                    corrections += 1
+                    pending_retries.remove(tool)
                 if tool in READ_TOOLS:
                     read_calls += 1
                     read_signatures[(tool, _args_key(step.get("args", {})))] += 1
 
             repeated_reads += sum(count - 1 for count in read_signatures.values())
-            for index, retry in enumerate(retries_for_day[:-1]):
-                if retry is True and _observation_succeeded(
-                    steps[index + 1].get("observation")
-                ):
-                    corrections += 1
 
     return {
         "trace_count": len(traces),
@@ -167,6 +166,7 @@ def _collect_trace_metrics(
         "retry_true": retry_true,
         "retry_false": retry_false,
         "corrections_after_retry": corrections,
+        "retry_correction_percentage": 100.0 * corrections / retry_true if retry_true else 0.0,
         "day_status_counts": dict(sorted(status_counts.items())),
         "day_statuses": day_statuses,
         "trace_profit": trace_profit,
@@ -272,11 +272,12 @@ def _print_report(report: Dict[str, Any]) -> None:
         )
     )
     print(
-        "Retries: retry=True %d; retry=False %d; corrections after retry %d"
+        "Retries: retry=True %d; retry=False %d; corrections after retry %d (%.1f%%)"
         % (
             report["retry_true"],
             report["retry_false"],
             report["corrections_after_retry"],
+            report["retry_correction_percentage"],
         )
     )
     print("Day statuses:")
