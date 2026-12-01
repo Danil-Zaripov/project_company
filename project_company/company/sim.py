@@ -313,6 +313,14 @@ class CompanySim:
         self.verified_events[event_id] = res
         return res
 
+    def supplier_delay(self, supplier_id: str) -> int:
+        if supplier_id in self._supplier_delays:
+            until_day, extra_days = self._supplier_delays[supplier_id]
+            if self.day <= until_day:
+                return extra_days
+
+        return 0
+
     def place_order(self, supplier_id: str, qty: int, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
         """Размещает заказ на поставку с защитой ключом идемпотентности."""
         self._ensure_open()
@@ -333,11 +341,8 @@ class CompanySim:
         if cost > self.cash:
             raise SimError("недостаточно средств: нужно %.2f, в кассе %.2f" % (cost, self.cash))
 
-        extra = 0
-        if supplier_id in self._supplier_delays:
-            until_day, extra_days = self._supplier_delays[supplier_id]
-            if self.day <= until_day:
-                extra = extra_days
+        extra = self.supplier_delay(supplier_id)
+
         eta_day = self.day + spec.lead_time + extra
 
         for ev in self._events_by_day.get(self.day, []):

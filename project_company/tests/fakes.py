@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Подставная модель. Тесты не ходят в сеть и не зависят от доступности шлюза"""
+
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, List, Union
+from typing import Any, Callable, Dict, List, Sequence, Union
 
 from desk.llm import Reply, ToolCall, Usage
 
@@ -11,7 +12,9 @@ Step = Union[str, Dict[str, Any], Callable[[List[dict]], Any]]
 
 
 def text_reply(text: str, usage: Usage = None) -> Reply:
-    return Reply(text, [], usage or Usage(calls=1), "end_turn", [{"type": "text", "text": text}])
+    return Reply(
+        text, [], usage or Usage(calls=1), "end_turn", [{"type": "text", "text": text}]
+    )
 
 
 class FakeLLM:
@@ -21,7 +24,7 @@ class FakeLLM:
     несколько вызовов {"tools": [...]} или функция от истории сообщений
     """
 
-    def __init__(self, script: List[Step], tokens: int = 100):
+    def __init__(self, script: Sequence[Step], tokens: int = 100):
         self.script = list(script)
         self.calls: List[Dict[str, Any]] = []
         self.ledger: List[Usage] = []
@@ -39,9 +42,14 @@ class FakeLLM:
         self.ledger.append(usage)
         if isinstance(step, dict):
             steps = step["tools"] if "tools" in step else [step]
-            calls = [ToolCall("toolu_%d_%d" % (len(self.calls), i), s["tool"], s["args"])
-                     for i, s in enumerate(steps)]
-            blocks = [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.input} for c in calls]
+            calls = [
+                ToolCall("toolu_%d_%d" % (len(self.calls), i), s["tool"], s["args"])
+                for i, s in enumerate(steps)
+            ]
+            blocks = [
+                {"type": "tool_use", "id": c.id, "name": c.name, "input": c.input}
+                for c in calls
+            ]
             return Reply("", calls, usage, "tool_use", blocks)
         return text_reply(str(step), usage)
 
